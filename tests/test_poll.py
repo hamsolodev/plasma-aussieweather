@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from datetime import UTC, datetime
@@ -91,6 +92,127 @@ def run_main(api, geohash, query):
     ):
         poll.main(["poll.py", "1.8.0", geohash, query])
     return json.loads(out.getvalue())
+
+
+class PlaceApiTest(unittest.TestCase):
+    def setUp(self):
+        self.station = {"id": "12345", "name": "Station"}
+        self.place = {
+            "name": "Seaford",
+            "timezone": "Australia/Adelaide",
+            "coordinate": {"longitude": 138.477, "latitude": -35.186},
+            "location_hierarchy": {"state": {"abbrev": "SA"}, "nearest": self.station},
+            "gridcells": {"forecast": {"x": 444, "y": 196}},
+        }
+        self.api = FakeApi(
+            {
+                "/locations/places/autocomplete?name=Seaford&limit=30&website-sort=true": {
+                    "candidates": [
+                        {"type": "place", "name": "Seaford", "state": state, "id": state}
+                        for state in ("VIC", "SA")
+                    ]
+                },
+                "/locations/places/details/place/SA?"
+                + urllib.parse.urlencode(
+                    {"filter": poll.STATION_FILTER, "radius": 100000, "nearby_limit": 10}
+                ): {"place": self.place},
+                "/observations/latest/012345/atm/surf_air?include_qc_results=false": {
+                    "obs": {"temp": {"dry_bulb_1min_cel": 0}, "wind": {"speed_10m_mps": 5}}
+                },
+                "/forecasts/daily/444/196?timezone=Australia%2FAdelaide": {
+                    "fcst": {
+                        "daily": [
+                            {
+                                "date_utc": "2026-10-23T13:30:00Z",
+                                "atm": {"surf_air": {"temp_max_cel": 20}},
+                            }
+                        ]
+                    }
+                },
+                "/forecasts/astro/138.477/-35.186": http_error(404),
+                "/warnings/list?area_type=coordinate&area_code=138.47%2C-35.18": http_error(503),
+                "/forecasts/1hourly/444/196?timezone=Australia%2FAdelaide": http_error(503),
+            }
+        )
+
+        for value in self.api.responses.values():
+            if isinstance(value, urllib.error.HTTPError):
+                self.addCleanup(value.close)
+
+    def test_forbidden_with_and_without_legacy_cache(self):
+        for key, path in [
+            ("", "/locations?search=Seaford"),
+            ("r1f93c", "/locations/r1f93c/observations"),
+        ]:
+            old = FakeApi({path: http_error(403)})
+            with mock.patch.object(poll, "make_get", side_effect=[old, self.api]) as factory:
+                result = poll.poll_weather("1.8", key, "Seaford sa", NOW, IMAGE_DIR)
+                factory.assert_called_with("1.8", poll.PLACE_API)
+            self.assertEqual(result["geohash"], "place:SA")
+            self.assertEqual(result["locationName"], "Seaford, SA")
+            self.assertEqual(result["observations"]["temp"], 0)
+            self.assertEqual(result["observations"]["wind"]["speed_kilometre"], 18)
+            self.assertEqual(result["forecast"][0]["temp_max"], 20)
+            for extra in ("warnings", "hourly"):
+                self.assertIsNone(result[extra])
+                self.assertIn("503", result[extra + "Error"])
+
+    def test_cached_place_skips_legacy_and_search(self):
+        with mock.patch.object(poll, "make_get", return_value=self.api) as factory:
+            poll.poll_weather("1.8", "place:SA", "Seaford SA", NOW, IMAGE_DIR)
+            factory.assert_called_once_with("1.8", poll.PLACE_API)
+        self.assertIn("/details/place/SA?", self.api.requested[0])
+
+    def test_wind_only_station(self):
+        hierarchy = {"nearest": {"id": "76543", "name": "Beach"}, "nearby": [self.station]}
+        self.api.responses["/observations/latest/076543/atm/surf_air?include_qc_results=false"] = {
+            "obs": {"temp": {"dry_bulb_1min_cel": None}}
+        }
+        self.assertEqual(
+            poll.nearby_observations(self.api, hierarchy)["station"]["name"], "Station"
+        )
+
+    def test_warning_expiry_and_escaping(self):
+        get = lambda path: {
+            "warnings": [
+                {"id": "expired", "expires_datetime_utc": NOW.isoformat()},
+                {"id": "cancelled", "issue_type": "Cancel"},
+                {"id": "current", "sub_title": "<img src=x>"},
+            ]
+        }
+        warnings = poll.place_warnings(get, 153, -27, NOW)
+        self.assertEqual([w["id"] for w in warnings], ["current"])
+        self.assertNotIn("<img", warnings[0]["html"])
+
+    def test_hour_uses_containing_interval_for_icon_only(self):
+        day = "2026-10-23T13:30:00Z"
+        hours = [
+            {
+                "date_utc": day,
+                "1hourly": [
+                    {"time_utc": "2026-10-24T01:00:00Z", "atm": {"surf_air": {"temp_cel": 15}}}
+                ],
+            }
+        ]
+        intervals = [
+            {
+                "3hourly": [
+                    {
+                        "start_time_utc": "2026-10-24T00:00:00Z",
+                        "end_time_utc": "2026-10-24T03:00:00Z",
+                        "atm": {
+                            "surf_air": {
+                                "weather": {"icon_code": 12},
+                                "precip": {"precip_any_probability_percent": 70},
+                            }
+                        },
+                    }
+                ]
+            }
+        ]
+        slot = next(poll.hourly_views(hours, intervals, {}))
+        self.assertEqual(slot["icon_descriptor"], "rain")
+        self.assertNotIn("rain", slot)
 
 
 class ResponseSizeTest(unittest.TestCase):
@@ -248,12 +370,12 @@ class ErrorKindTest(unittest.TestCase):
 
     def test_client_error_is_permanent(self):
         result = run_main(
-            location_api("r1ppnx", **{"/locations/r1ppnx/observations": http_error(403)}),
+            location_api("r1ppnx", **{"/locations/r1ppnx/observations": http_error(400)}),
             "r1ppnx",
             "Seaford VIC",
         )
         self.assertEqual((result["error"], result["permanent"]), ("http", True))
-        self.assertIn("403", result["detail"])
+        self.assertIn("400", result["detail"])
 
     def test_server_error_and_rate_limit_are_retried(self):
         for code in (500, 503, 429):

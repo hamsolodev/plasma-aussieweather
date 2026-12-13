@@ -9,7 +9,7 @@ engine as
 
     python3 -I poll.py VERSION GEOHASH QUERY
 
-GEOHASH is the cached result of an earlier lookup; when it is empty, QUERY
+GEOHASH is the cached geohash or place:ID; when it is empty, QUERY
 ("Suburb STATE") is resolved first. Every outcome is one JSON object on
 stdout carrying "ok"; the exit status is always 0.
 """
@@ -20,6 +20,7 @@ import collections
 import grp
 import hashlib
 import html
+import http.client
 import json
 import os
 import pathlib
@@ -36,6 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
+from decimal import ROUND_DOWN, Decimal
 from html.parser import HTMLParser
 
 API = "https://api.weather.bom.gov.au/v1"
@@ -124,7 +126,7 @@ class HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def make_get(version):
+def make_get(version, api=API):
     """A GET-and-parse-JSON function for API paths."""
     headers = {
         "User-Agent": "net.tropism.plasma.aussieweather/" + version,
@@ -133,7 +135,7 @@ def make_get(version):
     opener = urllib.request.build_opener(HttpsOnlyRedirects)
 
     def get(path):
-        request = urllib.request.Request(API + path, headers=headers)
+        request = urllib.request.Request(api + path, headers=headers)
         with opener.open(request, timeout=15) as response:
             body = response.read(MAX_RESPONSE + 1)
         if len(body) > MAX_RESPONSE:
@@ -181,8 +183,8 @@ def search(get, place):
     return get("/locations?search=" + urllib.parse.quote(place)).get("data", [])
 
 
-def resolve(get, query):
-    """Look QUERY up and return (geohash, display name).
+def choose_location(lookup, query):
+    """Look QUERY up and return the matching location.
 
     When QUERY names a state, only places in that state match: "Seaford
     NSW" is not found rather than quietly becoming Seaford, VIC. A last
@@ -194,15 +196,19 @@ def resolve(get, query):
     place, state = split_state(query)
     if not place:
         raise Failure("no_location", permanent=True)
-    locations = search(get, place)
+    locations = lookup(place)
     if state:
         locations = [l for l in locations if (l.get("state") or "").upper() == state]
     elif not locations and len(place.split()) > 1:
         shorter = place.rsplit(None, 1)[0]
-        locations = [l for l in search(get, shorter) if same_place(l.get("name") or "", shorter)]
+        locations = [l for l in lookup(shorter) if same_place(l.get("name") or "", shorter)]
     if not locations:
         raise Failure("not_found", query.strip(), permanent=True)
-    location = locations[0]
+    return locations[0]
+
+
+def resolve(get, query):
+    location = choose_location(lambda term: search(get, term), query)
     geohash = (location.get("geohash") or "")[:6]
     if not GEOHASH.fullmatch(geohash):
         raise Failure("bad_response", "location without a geohash")
@@ -820,12 +826,320 @@ def collect(get, geohash, query, now, cache):
     return out
 
 
+# A separate namespace for place IDs in the existing per-query lookup cache.
+FEED_ERRORS = (
+    Failure,
+    OSError,
+    http.client.HTTPException,
+    LookupError,
+    TypeError,
+    ValueError,
+    AttributeError,
+)
+PLACE_API = "https://api.bom.gov.au/apikey/v1"
+PLACE_KEY = re.compile(r"place:([A-Za-z0-9_-]{1,80})")
+STATION_FILTER = (
+    "nearby_type:bom_stn,elevation:300,capability:SENSOR_TEMPERATURE_DB,match_coastal_status:true"
+)
+ICONS = {
+    1: "sunny",
+    2: "clear",
+    3: "partly_cloudy",
+    4: "cloudy",
+    6: "hazy",
+    8: "light_shower",
+    9: "windy",
+    10: "fog",
+    11: "shower",
+    12: "rain",
+    13: "dusty",
+    14: "frost",
+    15: "snow",
+    16: "storm",
+    17: "light_shower",
+    18: "heavy_shower",
+}
+
+
+def place_lookup(get, query):
+    def candidates(term):
+        if len(term) < MIN_SEARCH:
+            return []
+        result = get(
+            "/locations/places/autocomplete?"
+            + urllib.parse.urlencode({"name": term, "limit": 30, "website-sort": "true"})
+        )
+        places = [p for p in result["candidates"] if p.get("type") == "place"]
+        return sorted(places, key=lambda p: not same_place(p["name"], term))
+
+    key = "place:" + choose_location(candidates, query)["id"]
+    if not PLACE_KEY.fullmatch(key):
+        raise Failure("bad_response", "invalid place ID")
+    return key
+
+
+def speed(mps):
+    return round(mps * 3.6) if mps is not None else None
+
+
+def station_observations(get, station):
+    number = str(int(station["id"])).zfill(6)
+    data = get(f"/observations/latest/{number}/atm/surf_air?include_qc_results=false")
+    obs = data["obs"]
+    temp, wind = obs.get("temp") or {}, obs.get("wind") or {}
+    return {
+        "temp": temp.get("dry_bulb_1min_cel"),
+        "temp_feels_like": temp.get("apparent_1min_cel"),
+        "humidity": temp.get("rel_hum_percent"),
+        "dew_point": temp.get("dew_pnt_1min_cel"),
+        "station": {"name": station["name"], "distance": station.get("distance")},
+        "pressure": (obs.get("pres") or {}).get("msl_hpa"),
+        "rain_since_9am": (obs.get("precip") or {}).get("since_0900lct_total_mm"),
+        "wind": {
+            "direction": wind.get("dirn_10m_ord"),
+            "speed_kilometre": speed(wind.get("speed_10m_mps")),
+        },
+        "gust": {"speed_kilometre": speed(wind.get("gust_speed_10m_mps"))},
+    }
+
+
+def nearby_observations(get, hierarchy):
+    # A nominal temperature station can be reporting wind alone. Bound
+    # the extra requests and keep the nearest partial report if necessary.
+    stations = [hierarchy.get("nearest"), *(hierarchy.get("nearby") or [])]
+    partial = None
+    failure = Failure("bad_response", "no nearby observation station")
+    for station in stations[:3]:
+        if not station:
+            continue
+        try:
+            report = station_observations(get, station)
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            failure = failure_from(error)
+            continue
+        if report["temp"] is not None:
+            return report
+        partial = partial or report
+    if partial:
+        return partial
+    raise failure
+
+
+def surface(row):
+    return row["atm"]["surf_air"]
+
+
+def daily_view(row, descriptions, sun):
+    air = surface(row)
+    stamp = row["date_utc"]
+    desc = descriptions.get(stamp, {})
+    day = {
+        "date": stamp,
+        "temp_min": air.get("temp_min_cel"),
+        "temp_max": air.get("temp_max_cel"),
+        "icon_descriptor": ICONS.get(air.get("weather", {}).get("icon_code"), ""),
+        "short_text": desc.get("precis_text"),
+        "extended_text": desc.get("locality_text") or desc.get("public_district_text"),
+        "rain": {"chance": air.get("precip", {}).get("any_probability_percent")},
+    }
+    uv = air.get("radiation", {}).get("uv_clear_sky_max_code")
+    if uv is not None:
+        idx = round(uv)
+        levels = ["low", "moderate", "high", "very_high", "extreme"]
+        day["uv"] = {"max_index": idx, "category": levels[sum(idx >= v for v in (3, 6, 8, 11))]}
+    if stamp in sun:
+        day["astronomical"] = sun[stamp]
+    return day
+
+
+def hourly_views(hours, periods, sun):
+    # Icons describe intervals. A three-hour rain probability is not an hourly one.
+    slots = [r for d in periods for r in d["3hourly"]]
+    directions = [
+        "N",
+        "NNE",
+        "NE",
+        "ENE",
+        "E",
+        "ESE",
+        "SE",
+        "SSE",
+        "S",
+        "SSW",
+        "SW",
+        "WSW",
+        "W",
+        "WNW",
+        "NW",
+        "NNW",
+    ]
+    for day in hours:
+        times = sun.get(day["date_utc"], {})
+        rise, setting = times.get("sunrise_time"), times.get("sunset_time")
+        for row in day["1hourly"]:
+            air = surface(row)
+            stamp = row["time_utc"]
+            period = next(
+                (surface(r) for r in slots if r["start_time_utc"] <= stamp < r["end_time_utc"]), {}
+            )
+            wind = air.get("wind", {})
+            degrees = wind.get("dirn_10m_deg_t")
+            direction = directions[round(degrees / 22.5) % 16] if degrees is not None else ""
+            yield {
+                "time": stamp,
+                "temp": air.get("temp_cel"),
+                "temp_feels_like": air.get("temp_apparent_cel"),
+                "relative_humidity": air.get("hum_relative_percent"),
+                "dew_point": air.get("temp_dew_pt_cel"),
+                "uv": air.get("radiation", {}).get("uv_clear_sky_code"),
+                "wind": {
+                    "direction": direction,
+                    "speed_kilometre": speed(wind.get("speed_10m_avg_mps")),
+                    "gust_speed_kilometre": speed(wind.get("gust_speed_10m_max_mps")),
+                },
+                "icon_descriptor": ICONS.get(period.get("weather", {}).get("icon_code"), ""),
+                "is_night": bool(rise and setting and not rise <= stamp < setting),
+            }
+
+
+def place_warnings(get, lon, lat, now):
+    # BoM takes longitude first, truncated toward zero at two decimals.
+    code = ",".join(
+        str(Decimal(str(v)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)) for v in (lon, lat)
+    )
+    result = get(
+        "/warnings/list?" + urllib.parse.urlencode({"area_type": "coordinate", "area_code": code})
+    )
+    warnings = []
+    for item in result["warnings"]:
+        if not isinstance(item, dict) or item.get("issue_type") in (
+            "Cancel",
+            "Cancellation",
+            "Cancelled",
+        ):
+            continue
+        expiry = item.get("expires_datetime_utc")
+        if not is_current({"expiry_time": expiry}, now):
+            continue
+        body = "\n".join(
+            text_field([item], key) for key in ("sub_title", "area_summary", "phenomena_summary")
+        ).strip()
+        warnings.append(
+            {
+                "id": text_field([item], "id"),
+                "title": text_field([item], "title"),
+                "phase": "",
+                "issue_time": text_field([item], "issue_datetime_utc"),
+                "expiry_time": expiry or "",
+                "html": linkify(body),
+                "images": [],
+            }
+        )
+        if len(warnings) >= MAX_WARNINGS:
+            break
+    return warnings
+
+
+def place_details(get, key):
+    params = urllib.parse.urlencode(
+        {"filter": STATION_FILTER, "radius": 100000, "nearby_limit": 10}
+    )
+    return get("/locations/places/details/place/" + key.removeprefix("place:") + "?" + params)[
+        "place"
+    ]
+
+
+def collect_place(get, key, query, now):
+    if PLACE_KEY.fullmatch(key):
+        try:
+            place = place_details(get, key)
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            error.close()
+            key = ""
+    if not PLACE_KEY.fullmatch(key):
+        key = place_lookup(get, query)
+        place = place_details(get, key)
+    hierarchy = place["location_hierarchy"]
+    grid = place["gridcells"]["forecast"]
+    lon, lat = float(place["coordinate"]["longitude"]), float(place["coordinate"]["latitude"])
+    zone = urllib.parse.urlencode({"timezone": place["timezone"]})
+
+    def forecast(kind):
+        return get(f"/forecasts/{kind}/{int(grid['x'])}/{int(grid['y'])}?{zone}")["fcst"]
+
+    out = {
+        "ok": True,
+        "geohash": key,
+        "locationName": place["name"] + ", " + hierarchy["state"]["abbrev"],
+        "observations": nearby_observations(get, hierarchy),
+    }
+    daily = forecast("daily")["daily"]
+    if not daily:
+        raise Failure("bad_response", "empty daily forecast")
+    sun, descriptions = {}, {}
+    try:
+        astro = get(f"/forecasts/astro/{lon}/{lat}")["fcst"]["daily"]
+        sun = {
+            r["date_utc"]: {
+                "sunrise_time": r["astro"]["sunrise_utc"],
+                "sunset_time": r["astro"]["sunset_utc"],
+            }
+            for r in astro
+        }
+    except FEED_ERRORS as e:
+        failure_from(e)
+    area = hierarchy.get("precis_fcst") or hierarchy.get("locality_fcst")
+    if area:
+        try:
+            texts = get(
+                "/forecasts/texts?" + urllib.parse.urlencode({"aac": area["aac"]}) + "&" + zone
+            )
+            descriptions = {r["date_utc"]: surface(r)["weather"] for r in texts["fcst"]["daily"]}
+        except FEED_ERRORS as e:
+            failure_from(e)
+    out["forecast"] = [daily_view(row, descriptions, sun) for row in daily[:8]]
+    try:
+        out["warnings"] = place_warnings(get, lon, lat, now)
+    except FEED_ERRORS as e:
+        out["warnings"] = None
+        out["warningsError"] = failure_from(e).detail
+    try:
+        hours = forecast("1hourly")
+        try:
+            periods = forecast("3hourly")
+        except FEED_ERRORS as e:
+            failure_from(e)
+            periods = []
+        out["hourly"] = list(hourly_views(hours, periods, sun))[:12]
+    except FEED_ERRORS as e:
+        out["hourly"] = None
+        out["hourlyError"] = failure_from(e).detail
+    return out
+
+
+def poll_weather(version, geohash, query, now, cache):
+    if not query.strip():
+        raise Failure("no_location", permanent=True)
+    if not PLACE_KEY.fullmatch(geohash):
+        try:
+            return collect(make_get(version), geohash, query, now, cache)
+        except urllib.error.HTTPError as error:
+            if error.code != 403:
+                raise
+            error.close()
+    return collect_place(make_get(version, PLACE_API), geohash, query, now)
+
+
 def main(argv):
     version, geohash, query = argv[1:4]
     previous = signal.signal(signal.SIGALRM, _deadline_passed)
     signal.alarm(POLL_DEADLINE)
     try:
-        result = collect(make_get(version), geohash, query, datetime.now(UTC), user_cache())
+        result = poll_weather(version, geohash, query, datetime.now(UTC), user_cache())
     except (Exception, PollTimedOut) as e:  # noqa: BLE001 (every outcome is one JSON object)
         failure = failure_from(e)
         result = {

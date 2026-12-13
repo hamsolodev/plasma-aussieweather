@@ -110,7 +110,12 @@ made so, the maps are not shown and the widget says why.
 ### What it connects to
 
 - `api.weather.bom.gov.au` (HTTPS): the place's observations, forecasts
-  and warnings, every poll.
+  and warnings.
+- If BoM refuses a location, observation or daily forecast request with
+  HTTP 403, the widget uses `api.bom.gov.au` (HTTPS) and remembers the
+  resulting place ID for subsequent polls. This feed provides warning
+  summaries without maps and three-hour weather icons. The hourly strip
+  omits rain percentages because they cover three hours.
 - `ftp.bom.gov.au` (FTP, a file listing only) and `www.bom.gov.au`
   (HTTPS): the radar's frames and map layers, only while the Radar tab is
   on screen.
@@ -133,7 +138,7 @@ web pages open them in your browser.
 
 ## Troubleshooting
 
-- **"Cannot reach BoM"** — api.weather.bom.gov.au is unreachable from this
+- **"Cannot reach BoM"** — the BoM service is unreachable from this
   machine; the widget keeps showing the last data it had, dimmed in the
   panel once it is out of date, and retries.
 - **"BoM returned an error"** — BoM answered but refused the request. BoM
