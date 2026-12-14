@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.1 — 2026-12-14
+
+Fixes
+- Upgrading from 1.8.0 without logging out no longer leaves the widget
+  on "Waiting for data…" until the next login: Plasma keeps running the
+  old version's display code, which now accepts the new answers
+
 ## 1.9.0 — 2026-12-14
 
 Fixes
