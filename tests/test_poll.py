@@ -564,8 +564,31 @@ class CollectTest(unittest.TestCase):
     def test_result_names_the_request_it_answers(self):
         ok = run_main(place_api(), PLACE, "Seaford VIC")
         failed = run_main(FakeApi({Paths.search("Nowhere"): candidates()}), "", "Nowhere")
-        self.assertEqual(ok["request"], {"query": "Seaford VIC", "placeId": PLACE})
-        self.assertEqual(failed["request"], {"query": "Nowhere", "placeId": ""})
+        self.assertEqual(
+            ok["request"], {"query": "Seaford VIC", "placeId": PLACE, "geohash": PLACE}
+        )
+        self.assertEqual(failed["request"], {"query": "Nowhere", "placeId": "", "geohash": ""})
+
+    def test_the_qml_of_1_8_0_takes_the_answers(self):
+        # Plasma keeps 1.8.0's QML loaded after an upgrade, until the next
+        # login, and runs this poll.py with it. That QML passes its cached
+        # geohash (one BoM no longer knows) and takes only an answer for
+        # it, as its Helpers.isPollFor checked; then it caches "geohash".
+        def is_poll_for_1_8_0(request, query, geohash):
+            return request["query"] == query and request["geohash"] == geohash
+
+        api = place_api(
+            **{
+                Paths.details("r1ppnx"): http_error(404),
+                Paths.search("Seaford"): candidates(SEAFORD_VIC),
+            }
+        )
+        first = run_main(api, "r1ppnx", "Seaford VIC")
+        self.assertTrue(is_poll_for_1_8_0(first["request"], "Seaford VIC", "r1ppnx"))
+        self.assertEqual(first["geohash"], PLACE)
+        second = run_main(place_api(), first["geohash"], "Seaford VIC")
+        self.assertTrue(second["ok"])
+        self.assertTrue(is_poll_for_1_8_0(second["request"], "Seaford VIC", PLACE))
 
     def test_lookup_reports_the_resolved_location(self):
         api = place_api(**{Paths.search("Seaford"): candidates(SEAFORD_VIC)})

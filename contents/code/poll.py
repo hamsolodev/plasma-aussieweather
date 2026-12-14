@@ -1404,6 +1404,7 @@ def collect(api, place_id, query, now, cache):
         place_id, out["locationName"] = resolve(api, query)
         place = place_details(api, place_id)
     out["placeId"] = place_id
+    out[OLD_QML_KEY] = place_id
     sun = sun_times(api, place)
     out["observations"] = observations_for(api, place, now)
     # One more day than the widget shows: just after local midnight BoM
@@ -1440,6 +1441,15 @@ def collect(api, place_id, query, now, cache):
     return out
 
 
+# Plasma keeps a widget's QML loaded until plasmashell restarts, but runs
+# poll.py from disk each poll, so a widget upgraded from 1.8.0 or earlier
+# in a running session pairs 1.8.0's QML with this script. That QML takes
+# only a result whose request.geohash is the place it asked for, and
+# caches the result's "geohash" as the place: both are given, as the place
+# ID, so it works until the next login. The QML since 1.9.0 reads placeId.
+OLD_QML_KEY = "geohash"
+
+
 def main(argv):
     version, place_id, query = argv[1:4]
     previous = signal.signal(signal.SIGALRM, _deadline_passed)
@@ -1463,7 +1473,7 @@ def main(argv):
     responses.prune()
     # Every result names the request it answers: polls can overlap, and
     # the widget drops answers to a request it would no longer make.
-    result["request"] = {"query": query, "placeId": place_id}
+    result["request"] = {"query": query, "placeId": place_id, OLD_QML_KEY: place_id}
     print(json.dumps(result))
 
 
