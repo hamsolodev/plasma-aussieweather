@@ -9,7 +9,7 @@ msgstr ""
 "Project-Id-Version: plasma_applet_net.tropism.plasma.aussieweather\n"
 "Report-Msgid-Bugs-To: https://github.com/hamsolodev/plasma-aussieweather/"
 "issues\n"
-"POT-Creation-Date: 2026-10-25 14:53+1100\n"
+"POT-Creation-Date: 2026-12-14 22:29+1100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -224,47 +224,47 @@ msgctxt "UV index category"
 msgid "Extreme"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:77
+#: contents/ui/SunMoonRow.qml:75
 msgctxt "%1 and %2 are tomorrow's sunrise and sunset times"
 msgid "Tomorrow: sunrise %1, sunset %2"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:90
+#: contents/ui/SunMoonRow.qml:88
 msgctxt "moon phase"
 msgid "New Moon"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:91
+#: contents/ui/SunMoonRow.qml:89
 msgctxt "moon phase"
 msgid "Waxing Crescent"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:92
+#: contents/ui/SunMoonRow.qml:90
 msgctxt "moon phase"
 msgid "First Quarter"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:93
+#: contents/ui/SunMoonRow.qml:91
 msgctxt "moon phase"
 msgid "Waxing Gibbous"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:94
+#: contents/ui/SunMoonRow.qml:92
 msgctxt "moon phase"
 msgid "Full Moon"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:95
+#: contents/ui/SunMoonRow.qml:93
 msgctxt "moon phase"
 msgid "Waning Gibbous"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:96
+#: contents/ui/SunMoonRow.qml:94
 msgctxt "moon phase"
 msgid "Last Quarter"
 msgstr ""
 
-#: contents/ui/SunMoonRow.qml:97
+#: contents/ui/SunMoonRow.qml:95
 msgctxt "moon phase"
 msgid "Waning Crescent"
 msgstr ""

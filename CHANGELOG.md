@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.9.0 — 2026-12-14
+
+Fixes
+- Weather works again: BoM shut off the service the widget used
+  (api.weather.bom.gov.au) to everything but its own website on
+  9 December, so every update failed with "HTTP 403 Forbidden" (#18).
+  The widget now uses api.bom.gov.au, the service BoM's website uses
+- Each update asks BoM for less: forecasts are fetched again only when
+  BoM issues new ones (about every six hours), and a place's details
+  and sunrise and sunset once a day, so most updates ask only for the
+  latest observations and warnings
+- Observations come from the nearest station that reports a
+  temperature; if none nearby does, the nearest station's wind is still
+  shown
+- A sunrise or sunset BoM leaves out is no longer shown as a time of
+  day (10:00am in Sydney)
+
+New
+- Hovering today's sunrise and sunset shows tomorrow's
+
+Changes
+- Each place is looked up once more after updating: the widget now
+  remembers BoM's place ID rather than the old service's geohash
+- Hourly forecasts show the chance of rain for the three hours each
+  hour falls in, which is what BoM now gives
+- Lord Howe Island gets observations and warnings, but no forecast:
+  BoM's new service has none for it
+
 ## 1.8.0 — 2026-10-24
 
 New
