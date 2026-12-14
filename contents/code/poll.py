@@ -928,8 +928,12 @@ MAX_OBSERVATION_AGE = timedelta(minutes=90)
 
 def observations_for(api, place, now):
     """The latest observations from the nearest of the place's stations
-    with a temperature at most MAX_OBSERVATION_AGE old; {} if none has.
-    A station BoM has no observations for (404) is passed over."""
+    with a temperature at most MAX_OBSERVATION_AGE old. If none has one,
+    the nearest station's that are that recent, without a temperature
+    (Frankston Beach measures wind alone): wind is still worth showing.
+    {} if no station has reported that recently. A station BoM has no
+    observations for (404) is passed over."""
+    without_temperature = {}
     for station in place.stations:
         path = path_with(
             f"/observations/latest/{station['id']}/atm/surf_air", include_qc_results="false"
@@ -943,12 +947,13 @@ def observations_for(api, place, now):
             continue
         obs = dig(found, "obs")
         observed = parse_time(obs.get("datetime_utc"))
-        if number(dig(obs, "temp").get("dry_bulb_1min_cel")) is None or observed is None:
+        if observed is None or now - observed > MAX_OBSERVATION_AGE:
             continue
-        if now - observed > MAX_OBSERVATION_AGE:
+        if number(dig(obs, "temp").get("dry_bulb_1min_cel")) is None:
+            without_temperature = without_temperature or observation_view(found, station)
             continue
         return observation_view(found, station)
-    return {}
+    return without_temperature
 
 
 def observation_view(found, station):
@@ -988,18 +993,34 @@ def by_date(found, kind):
     }
 
 
+# Sunrise and sunset, and a forecast's words, are extras: without them the
+# days still show, with no sun times or words (and night by the hourly
+# slot), so a failure to get them is deliberately ignored. Nothing is kept
+# of a failure: the next poll asks again.
+
+
 def sun_times(api, place):
-    """Sunrise and sunset by date_utc, for the days around now."""
-    found = api.json(f"/forecasts/astro/{place.longitude}/{place.latitude}")
+    """Sunrise and sunset by date_utc, for the days around now; {} if they
+    cannot be had (see above)."""
+    try:
+        found = api.json(f"/forecasts/astro/{place.longitude}/{place.latitude}")
+    except Exception as e:  # noqa: BLE001 (see above)
+        failure_from(e)  # closes an HTTP error's response
+        return {}
     return by_date(found, ("astro",))
 
 
 def forecast_texts(api, place):
     """The precis area's forecast words by date_utc; {} if the place has
-    no precis area."""
+    no precis area, or they cannot be had (see above)."""
     if not place.precis_area:
         return {}
-    found = api.json(path_with("/forecasts/texts", aac=place.precis_area, timezone=place.timezone))
+    path = path_with("/forecasts/texts", aac=place.precis_area, timezone=place.timezone)
+    try:
+        found = api.json(path)
+    except Exception as e:  # noqa: BLE001 (see above)
+        failure_from(e)  # closes an HTTP error's response
+        return {}
     return by_date(found, ("atm", "surf_air", "weather"))
 
 
@@ -1369,10 +1390,20 @@ def collect(api, place_id, query, now, cache):
     out = {"ok": True}
     if not PLACE_ID.fullmatch(place_id):
         place_id = ""
+    place = None
+    if place_id:
+        try:
+            place = place_details(api, place_id)
+        except urllib.error.HTTPError as e:
+            # BoM no longer knows the cached place: look it up again.
+            if e.code != 404:
+                raise
+            e.close()
+            place_id = ""
     if not place_id:
         place_id, out["locationName"] = resolve(api, query)
+        place = place_details(api, place_id)
     out["placeId"] = place_id
-    place = place_details(api, place_id)
     sun = sun_times(api, place)
     out["observations"] = observations_for(api, place, now)
     # One more day than the widget shows: just after local midnight BoM

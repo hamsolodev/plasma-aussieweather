@@ -526,6 +526,26 @@ class ErrorKindTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["placeId"], PLACE)
 
+    def test_a_place_bom_no_longer_knows_is_looked_up_again(self):
+        api = place_api(
+            **{
+                Paths.details("o999"): http_error(404),
+                Paths.search("Seaford"): candidates(SEAFORD_VIC),
+            }
+        )
+        result = run_main(api, "o999", "Seaford VIC")
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["placeId"], result["locationName"]), (PLACE, "Seaford, VIC"))
+
+    def test_a_place_found_and_then_not_known_is_not_found_again(self):
+        # A fresh lookup whose details 404 is an error, not a loop.
+        api = place_api(
+            **{Paths.details(): http_error(404), Paths.search("Seaford"): candidates(SEAFORD_VIC)}
+        )
+        result = run_main(api, "", "Seaford VIC")
+        self.assertEqual((result["error"], result["permanent"]), ("http", True))
+        self.assertEqual(api.requested.count(Paths.details()), 1)
+
     def test_a_place_without_its_details_is_a_bad_response(self):
         for broken in ({}, {"place": {"gridcells": {}}}, details(grid=("x", 1))):
             with self.subTest(broken):
@@ -690,8 +710,21 @@ class ObservationsTest(unittest.TestCase):
                 )
                 self.assertEqual(obs["temp"], 18.0)
 
-    def test_none_with_a_reading_is_empty(self):
-        obs, _ = self.collect(("86371",), **{Paths.observations("86371"): observation(temp=None)})
+    def test_without_any_temperature_the_nearest_wind_shows(self):
+        obs, _ = self.collect(
+            ("86371", "86388"),
+            **{
+                Paths.observations("86371"): observation(temp=None),
+                Paths.observations("86388"): observation(temp=None),
+            },
+        )
+        self.assertIsNone(obs["temp"])
+        self.assertEqual(obs["wind"], {"speed_kilometre": 11, "direction": "SSE"})
+        self.assertEqual(obs["station"]["distance"], 5213.2)
+
+    def test_none_reporting_recently_is_empty(self):
+        stale = observation(temp=None, at="2026-10-23T22:00:00Z")
+        obs, _ = self.collect(("86371",), **{Paths.observations("86371"): stale})
         self.assertEqual(obs, {})
 
     def test_stations_are_capped_and_checked(self):
@@ -701,8 +734,9 @@ class ObservationsTest(unittest.TestCase):
 
     def test_a_failing_station_fails_the_poll(self):
         # Only "no observations here" (404) passes to the next station.
-        with self.assertRaises(urllib.error.HTTPError):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
             self.collect(("86371", "86388"), **{Paths.observations("86371"): http_error(500)})
+        caught.exception.close()
 
 
 class ForecastTest(unittest.TestCase):
@@ -730,6 +764,16 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(
             out["forecast"][5]["astronomical"], {"sunrise_time": None, "sunset_time": None}
         )
+
+    def test_days_show_without_sun_times_or_words(self):
+        for error in (http_error(500), urllib.error.URLError("down")):
+            with self.subTest(error):
+                api = place_api(**{Paths.astro: error, Paths.texts: error})
+                out = poll.collect(api, PLACE, "Seaford VIC", NOW, IMAGE_DIR)
+                self.assertEqual(len(out["forecast"]), 8)
+                self.assertEqual(out["forecast"][1]["short_text"], "")
+                self.assertIsNone(out["forecast"][1]["astronomical"]["sunrise_time"])
+                self.assertFalse(any(h["is_night"] for h in out["hourly"]))
 
     def test_no_precis_area_asks_for_no_words(self):
         api = place_api(**{Paths.details(): details(precis="")})
