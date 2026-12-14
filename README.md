@@ -101,7 +101,10 @@ needed).
 Warning maps are saved as PNG files under
 `~/.cache/net.tropism.plasma.aussieweather/warnings/` (or under
 `$XDG_CACHE_HOME`), one directory per location, while their warnings are
-current. They are removed once no current warning uses them, and a
+current. BoM's slower-changing answers (forecasts, place details, sunrise
+and sunset) are kept beside them, in `responses/`, until they are due
+again, so that each poll asks BoM for little more than the latest
+observations and warnings. They are removed once no current warning uses them, and a
 location no longer shown loses its maps after a day. The cache directory
 must not be writable by other users (a group of your own is fine); the
 widget keeps its own directories private (mode 0700). If they cannot be
@@ -109,8 +112,11 @@ made so, the maps are not shown and the widget says why.
 
 ### What it connects to
 
-- `api.weather.bom.gov.au` (HTTPS): the place's observations, forecasts
-  and warnings, every poll.
+- `api.bom.gov.au` (HTTPS): the place's observations and warnings every
+  poll; its forecasts when BoM has issued new ones (about every six
+  hours), and its details and sunrise and sunset once a day. This is the
+  service BoM's own website uses. The widget used `api.weather.bom.gov.au`
+  until BoM closed it to other clients on 9 December 2026.
 - `ftp.bom.gov.au` (FTP, a file listing only) and `www.bom.gov.au`
   (HTTPS): the radar's frames and map layers, only while the Radar tab is
   on screen.
@@ -133,7 +139,7 @@ web pages open them in your browser.
 
 ## Troubleshooting
 
-- **"Cannot reach BoM"** — api.weather.bom.gov.au is unreachable from this
+- **"Cannot reach BoM"** — api.bom.gov.au is unreachable from this
   machine; the widget keeps showing the last data it had, dimmed in the
   panel once it is out of date, and retries.
 - **"BoM returned an error"** — BoM answered but refused the request. BoM

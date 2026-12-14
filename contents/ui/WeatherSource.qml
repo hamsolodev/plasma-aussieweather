@@ -13,7 +13,7 @@ QtObject {
     id: source
 
     // The plasmoid's configuration. locationSearch is read; the lookup cache
-    // (lastGeohash, lastLocationName, lastLocationSearch) is read and written.
+    // (lastPlaceId, lastLocationName, lastLocationSearch) is read and written.
     required property var config
     // The package version, which identifies the widget in its User-Agent.
     required property string version
@@ -31,7 +31,7 @@ QtObject {
     // How often to check whether a poll is due (Helpers.isDue).
     readonly property int dueCheckMs: 30000
 
-    property string _geohash: ""
+    property string _placeId: ""
     property real _lastPollMs: 0
     property int _retryCount: 0
     // Set once everything here is made, on the event loop's next turn, as in
@@ -48,7 +48,7 @@ QtObject {
     Component.onCompleted: {
         weather.locationName = locationSearch
         if (locationSearch !== "" && config.lastLocationSearch === locationSearch) {
-            if (config.lastGeohash) _geohash = config.lastGeohash
+            if (config.lastPlaceId) _placeId = config.lastPlaceId
             if (config.lastLocationName) weather.locationName = config.lastLocationName
         }
         Qt.callLater(() => {
@@ -60,8 +60,8 @@ QtObject {
     onLocationSearchChanged: {
         if (!_ready)
             return
-        _geohash = ""
-        config.lastGeohash        = ""
+        _placeId = ""
+        config.lastPlaceId        = ""
         config.lastLocationName   = ""
         config.lastLocationSearch = ""
         weather.clear()
@@ -75,7 +75,7 @@ QtObject {
         if (!_ready)
             return
         _lastPollMs = Date.now()
-        _poller.run([version, _geohash, locationSearch])
+        _poller.run([version, _placeId, locationSearch])
     }
 
     // A failure, as poll.py or scriptResult reports it, worded for the user.
@@ -94,7 +94,7 @@ QtObject {
     function _handlePoll(d) {
         // Drop an answer for a location no longer shown. Output that names no
         // request (it did not parse) can only be taken as this one's.
-        if (d.request !== undefined && !Helpers.isPollFor(d.request, locationSearch, _geohash))
+        if (d.request !== undefined && !Helpers.isPollFor(d.request, locationSearch, _placeId))
             return
 
         if (!d.ok) {
@@ -115,8 +115,8 @@ QtObject {
         _retry.stop()
 
         if (d.locationName) {
-            _geohash = d.geohash
-            config.lastGeohash        = d.geohash
+            _placeId = d.placeId
+            config.lastPlaceId        = d.placeId
             config.lastLocationName   = d.locationName
             config.lastLocationSearch = d.request.query
         }

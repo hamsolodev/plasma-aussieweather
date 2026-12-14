@@ -354,12 +354,12 @@ function scriptResult(data) {
              detail: stderr || ("exit code " + data["exit code"]) }
 }
 
-// Whether a poll answered `request` ({query, geohash}, as poll.py echoes
+// Whether a poll answered `request` ({query, placeId}, as poll.py echoes
 // it) is the poll that would be made now. Polls can overlap (the location
 // changed while a lookup was in flight), and a late answer for the old
 // location must not be shown, or cached as the new one's.
-function isPollFor(request, query, geohash) {
-    return !!request && request.query === query && request.geohash === geohash
+function isPollFor(request, query, placeId) {
+    return !!request && request.query === query && request.placeId === placeId
 }
 
 // Whether a radar listing is for the station now shown.

@@ -24,7 +24,7 @@ KCM.SimpleKCM {
     // Plasma passes the page a title (SimpleKCM has one) and a cfg_ property
     // for every config key, and logs "Setting initial properties failed" for
     // each one the page does not declare. The lookup cache's keys
-    // (lastGeohash, lastLocationName, lastLocationSearch) are left
+    // (lastPlaceId, lastLocationName, lastLocationSearch) are left
     // undeclared on purpose: Plasma writes every declared cfg_ value back on
     // Apply, which would put back the cache as it was when the dialog
     // opened, and counts any difference from it as an unsaved change.

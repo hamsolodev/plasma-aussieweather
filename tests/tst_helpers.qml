@@ -440,15 +440,15 @@ TestCase {
     // ── isPollFor / isRadarFor ────────────────────────────────────────────
 
     function test_isPollFor_matches_the_current_request() {
-        verify(Helpers.isPollFor({ query: "Kimba SA", geohash: "r4152n" }, "Kimba SA", "r4152n"))
-        verify(Helpers.isPollFor({ query: "Kimba SA", geohash: "" }, "Kimba SA", ""))
+        verify(Helpers.isPollFor({ query: "Kimba SA", placeId: "bsa_pt012" }, "Kimba SA", "bsa_pt012"))
+        verify(Helpers.isPollFor({ query: "Kimba SA", placeId: "" }, "Kimba SA", ""))
     }
 
     function test_isPollFor_rejects_an_overtaken_request() {
         // The location changed while a lookup was in flight.
-        verify(!Helpers.isPollFor({ query: "Seaford VIC", geohash: "" }, "Kimba SA", ""))
+        verify(!Helpers.isPollFor({ query: "Seaford VIC", placeId: "" }, "Kimba SA", ""))
         // A poll of the old cached place, after the cache was reset.
-        verify(!Helpers.isPollFor({ query: "Kimba SA", geohash: "r1ppnx" }, "Kimba SA", ""))
+        verify(!Helpers.isPollFor({ query: "Kimba SA", placeId: "o2605736537" }, "Kimba SA", ""))
         verify(!Helpers.isPollFor(undefined, "Kimba SA", ""))
     }
 

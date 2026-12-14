@@ -7,16 +7,24 @@
 ScriptRunner.qml runs this, for WeatherSource, through Plasma's executable
 engine as
 
-    python3 -I poll.py VERSION GEOHASH QUERY
+    python3 -I poll.py VERSION PLACE QUERY
 
-GEOHASH is the cached result of an earlier lookup; when it is empty, QUERY
-("Suburb STATE") is resolved first. Every outcome is one JSON object on
-stdout carrying "ok"; the exit status is always 0.
+PLACE is a BoM place ID, the cached result of an earlier lookup; when it is
+empty, QUERY ("Suburb STATE") is resolved first. Every outcome is one JSON
+object on stdout carrying "ok"; the exit status is always 0.
+
+The API is the one BoM's own website uses (api.bom.gov.au/apikey/v1). It is
+undocumented; BoM closed the older api.weather.bom.gov.au/v1 to every
+client other than its website on 2026-12-09. A place has a forecast grid
+cell, a precis forecast area and nearby observation stations: forecasts
+come from the cell, observations from the nearest station with a reading.
+The output keeps the field names the widget read from the older API.
 """
 
 import base64
 import binascii
 import collections
+import decimal
 import grp
 import hashlib
 import html
@@ -35,11 +43,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 
-API = "https://api.weather.bom.gov.au/v1"
-# The largest real response, a heatwave warning with its maps, is 478 KB.
+API = "https://api.bom.gov.au/apikey/v1"
+# The largest response seen, an hourly forecast, is 60 KB; a warning's map
+# is fetched on its own, and capped as an image.
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_WARNINGS = 20
 
@@ -59,7 +68,13 @@ def limit_memory():
 # The states and territories as BoM names them; OT is the other
 # territories (Norfolk, Christmas and the Cocos Islands).
 STATES = {"ACT", "NSW", "NT", "OT", "QLD", "SA", "TAS", "VIC", "WA"}
-GEOHASH = re.compile(r"[0-9b-hjkmnp-z]{6}")
+# A BoM place ID: "o2605736537" (Seaford, VIC), "a41316" (Seaford Heights,
+# SA), "bwa_pt192" (Dampier, WA). It names a directory and goes in a path,
+# so nothing else is taken for one.
+PLACE_ID = re.compile(r"[a-z][a-z0-9_]{1,31}")
+# A place as the older API named it. Their image directories are left from
+# before the switch, and pruned like any former place's.
+LEGACY_GEOHASH = re.compile(r"[0-9b-hjkmnp-z]{6}")
 
 
 # A whole poll's limit. Each read has a 15 s timeout, but a server dripping
@@ -124,23 +139,39 @@ class HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def make_get(version):
-    """A GET-and-parse-JSON function for API paths."""
-    headers = {
-        "User-Agent": "net.tropism.plasma.aussieweather/" + version,
-        "Accept": "application/json",
-    }
-    opener = urllib.request.build_opener(HttpsOnlyRedirects)
+class Api:
+    """The BoM API, asked by path: JSON answers, and warning maps."""
 
-    def get(path):
+    def __init__(self, version):
+        self.user_agent = "net.tropism.plasma.aussieweather/" + version
+        self.opener = urllib.request.build_opener(HttpsOnlyRedirects)
+
+    def _read(self, path, accept):
+        headers = {"User-Agent": self.user_agent, "Accept": accept}
         request = urllib.request.Request(API + path, headers=headers)
-        with opener.open(request, timeout=15) as response:
+        with self.opener.open(request, timeout=15) as response:
             body = response.read(MAX_RESPONSE + 1)
         if len(body) > MAX_RESPONSE:
             raise Failure("bad_response", f"a response over {MAX_RESPONSE} bytes")
-        return json.loads(body)
+        return body
 
-    return get
+    def json(self, path):
+        """The JSON at PATH, parsed."""
+        return json.loads(self._read(path, "application/json"))
+
+    def image(self, path):
+        """The bytes at PATH, which should be a PNG: the caller checks."""
+        return self._read(path, "image/png")
+
+
+def make_api(version):
+    """The API, identifying the widget's VERSION."""
+    return Api(version)
+
+
+def path_with(path, **params):
+    """PATH with PARAMS as its query string."""
+    return path + "?" + urllib.parse.urlencode(params) if params else path
 
 
 def split_state(query):
@@ -170,19 +201,25 @@ def same_place(a, b):
     return len(a) == len(b) and all(map(same_word, a, b))
 
 
-# BoM answers a shorter search with 403 Forbidden.
+# The older API answered a shorter search with 403 Forbidden; one or two
+# letters match too much to be worth asking about.
 MIN_SEARCH = 3
 
 
-def search(get, place):
-    """BoM's locations matching PLACE; none if it is too short to search."""
+def search(api, place):
+    """BoM's places matching PLACE, as dicts; none if it is too short to
+    search. Other kinds of result, and malformed ones, are left out."""
     if len(place) < MIN_SEARCH:
         return []
-    return get("/locations?search=" + urllib.parse.quote(place)).get("data", [])
+    found = api.json(path_with("/locations/places/autocomplete", name=place, limit=20))
+    candidates = found.get("candidates") if isinstance(found, dict) else None
+    return [
+        c for c in candidates or [] if isinstance(c, dict) and c.get("type", "place") == "place"
+    ]
 
 
-def resolve(get, query):
-    """Look QUERY up and return (geohash, display name).
+def resolve(api, query):
+    """Look QUERY up and return (place ID, display name).
 
     When QUERY names a state, only places in that state match: "Seaford
     NSW" is not found rather than quietly becoming Seaford, VIC. A last
@@ -194,19 +231,21 @@ def resolve(get, query):
     place, state = split_state(query)
     if not place:
         raise Failure("no_location", permanent=True)
-    locations = search(get, place)
+    locations = search(api, place)
     if state:
-        locations = [l for l in locations if (l.get("state") or "").upper() == state]
+        locations = [l for l in locations if text_field([l], "state").upper() == state]
     elif not locations and len(place.split()) > 1:
         shorter = place.rsplit(None, 1)[0]
-        locations = [l for l in search(get, shorter) if same_place(l.get("name") or "", shorter)]
+        locations = [
+            l for l in search(api, shorter) if same_place(text_field([l], "name"), shorter)
+        ]
     if not locations:
         raise Failure("not_found", query.strip(), permanent=True)
     location = locations[0]
-    geohash = (location.get("geohash") or "")[:6]
-    if not GEOHASH.fullmatch(geohash):
-        raise Failure("bad_response", "location without a geohash")
-    return geohash, location.get("name", "") + ", " + location.get("state", "")
+    place_id = text_field([location], "id")
+    if not PLACE_ID.fullmatch(place_id):
+        raise Failure("bad_response", "a place without an ID")
+    return place_id, text_field([location], "name") + ", " + text_field([location], "state")
 
 
 def parse_time(value):
@@ -222,12 +261,12 @@ def parse_time(value):
 def is_current(warning, now):
     """False once BoM has cancelled the warning or it has expired.
 
-    The API keeps listing a cancelled warning (phase "cancelled") until its
-    original expiry, so the phase has to be checked as well as the time.
+    The API keeps listing a cancelled warning (issue type "Cancel") until
+    its original expiry, so the type has to be checked as well as the time.
     """
-    if warning.get("phase") == "cancelled":
+    if text_field([warning], "issue_type").lower() == "cancel":
         return False
-    expiry = parse_time(warning.get("expiry_time"))
+    expiry = parse_time(warning.get("expires_datetime_utc"))
     return expiry is None or expiry > now
 
 
@@ -315,6 +354,11 @@ def png_bytes(src):
         data = base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError):
         return None
+    return checked_png(data)
+
+
+def checked_png(data):
+    """DATA if it is a PNG of sane dimensions, else None."""
     if not data.startswith(PNG_SIGNATURE) or len(data) > MAX_IMAGE_BYTES:
         return None
     size = png_dimensions(data)
@@ -634,8 +678,8 @@ class ImageStore:
 FORMER_PLACE_AFTER = 24 * 3600
 
 
-def prune_former_places(cache, geohash):
-    """Tidy the image directories of places other than GEOHASH's, removing
+def prune_former_places(cache, place_id):
+    """Tidy the image directories of places other than PLACE_ID's, removing
     each once empty. Nothing is touched unless the directories above them
     are private."""
     if not ImageStore(cache, CACHE_NAME, "warnings").secure_existing():
@@ -644,7 +688,8 @@ def prune_former_places(cache, geohash):
         places = [
             p
             for p in (cache / CACHE_NAME / "warnings").iterdir()
-            if p.name != geohash and GEOHASH.fullmatch(p.name)
+            if p.name != place_id
+            and (PLACE_ID.fullmatch(p.name) or LEGACY_GEOHASH.fullmatch(p.name))
         ]
     except OSError:
         return
@@ -715,95 +760,639 @@ def text_field(records, *names):
     return ""
 
 
-def warning_view(records, images):
-    """The fields of a warning the widget shows, from RECORDS (its detail,
-    then its summary): its body as safe RichText, and the paths of its
-    images, saved in the ImageStore IMAGES."""
-    body = text_field(records, "message", "text", "description")
-    if LOOKS_LIKE_HTML.search(body):
-        body_html, pngs = sanitise(body)
-    else:
-        body_html, pngs = linkify(body), []
+def dig(record, *keys):
+    """The dict at KEYS within RECORD, one key per level; {} where a level
+    is missing or not a dict."""
+    for key in keys:
+        record = record.get(key) if isinstance(record, dict) else None
+    return record if isinstance(record, dict) else {}
+
+
+def number(value):
+    """VALUE if it is a number, else None: BoM sends null for a reading
+    not taken, and that must not show as 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def rounded(value):
+    """VALUE, a number, rounded to a whole one; else None."""
+    value = number(value)
+    return None if value is None else round(value)
+
+
+def kmh(mps):
+    """A speed in m/s as whole km/h, as the older API gave it; else None.
+    BoM's m/s figures are whole km/h converted (3.056 is 11 km/h)."""
+    mps = number(mps)
+    return None if mps is None else round(mps * 3.6)
+
+
+COMPASS = [
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+]  # fmt: skip
+
+
+def compass(degrees):
+    """A bearing in degrees as one of the 16 compass points; else ""."""
+    degrees = number(degrees)
+    return "" if degrees is None else COMPASS[round(degrees % 360 / 22.5) % 16]
+
+
+# BoM's icon codes and the descriptors the older API named them by, which
+# the widget maps to icons. 5 and 7 have not been seen; a day without a
+# descriptor gets its icon from its text.
+ICON_CODES = {
+    1: "sunny",
+    2: "clear",
+    3: "partly_cloudy",
+    4: "cloudy",
+    6: "hazy",
+    8: "light_rain",
+    9: "windy",
+    10: "fog",
+    11: "shower",
+    12: "rain",
+    13: "dusty",
+    14: "frost",
+    15: "snow",
+    16: "storm",
+    17: "light_shower",
+    18: "heavy_shower",
+    19: "tropical_cyclone",
+}
+
+
+def icon_descriptor(code):
+    """The descriptor for BoM's icon CODE; else None."""
+    code = rounded(code)
+    return None if code is None else ICON_CODES.get(code)
+
+
+def uv_category(index):
+    """The UV category of a whole UV INDEX, spelt as the older API spelt
+    it; else ""."""
+    if index is None:
+        return ""
+    for top, category in ((2, "low"), (5, "moderate"), (7, "high"), (10, "veryhigh")):
+        if index <= top:
+            return category
+    return "extreme"
+
+
+# ── The place ───────────────────────────────────────────────────────────
+
+# Stations with a thermometer, nearest first: a place's nearest station
+# may measure only wind (Frankston Beach does).
+STATION_FILTER = "nearby_type:bom_stn,capability:SENSOR_TEMPERATURE_DB"
+STATION_RADIUS = 100000
+MAX_STATIONS = 4
+STATION_ID = re.compile(r"\d{1,8}")
+AREA_CODE = re.compile(r"[A-Z]{2,3}_[A-Z]{2}\d{3}")
+TIMEZONE = re.compile(r"[A-Za-z_]+(/[A-Za-z_-]+){1,2}")
+
+
+class Place:
+    """What a poll needs to know of a place, from BoM's details of it."""
+
+    def __init__(self, details):
+        place = dig(details, "place")
+        grid = dig(place, "gridcells", "forecast")
+        hierarchy = dig(place, "location_hierarchy")
+        coordinate = dig(place, "coordinate")
+        x, y = grid.get("x"), grid.get("y")
+        if not all(isinstance(n, int) and not isinstance(n, bool) for n in (x, y)):
+            raise Failure("bad_response", "a place without a forecast grid cell")
+        # Off the grid, -1: Lord Howe Island has no grid forecast at all.
+        self.grid = (x, y) if x >= 0 and y >= 0 else None
+        self.timezone = text_field([place], "timezone")
+        self.longitude = number(coordinate.get("longitude"))
+        self.latitude = number(coordinate.get("latitude"))
+        if not TIMEZONE.fullmatch(self.timezone):
+            raise Failure("bad_response", "a place without a time zone")
+        if self.longitude is None or self.latitude is None:
+            raise Failure("bad_response", "a place without coordinates")
+        precis = text_field([dig(hierarchy, "precis_fcst")], "aac")
+        self.precis_area = precis if AREA_CODE.fullmatch(precis) else ""
+        self.stations = stations_of(hierarchy)
+
+    def grid_path(self, kind):
+        """The path of the forecast of KIND (daily, 1hourly, 3hourly) for
+        the place's grid cell; it must have one."""
+        x, y = self.grid
+        return path_with(f"/forecasts/{kind}/{x}/{y}", timezone=self.timezone)
+
+    def warning_area(self):
+        """The place's coordinates as the warnings list takes them: cut
+        towards zero to two decimal places, as BoM's website sends them."""
+        cut = [
+            decimal.Decimal(str(n)).quantize(decimal.Decimal("0.01"), rounding=decimal.ROUND_DOWN)
+            for n in (self.longitude, self.latitude)
+        ]
+        return f"{cut[0]},{cut[1]}"
+
+
+def stations_of(hierarchy):
+    """The place's stations, nearest first, at most MAX_STATIONS."""
+    nearby = hierarchy.get("nearby")
+    candidates = [hierarchy.get("nearest")] + (nearby if isinstance(nearby, list) else [])
+    stations, seen = [], set()
+    for station in candidates:
+        if not isinstance(station, dict):
+            continue
+        sid = str(station.get("id", ""))
+        if STATION_ID.fullmatch(sid) and sid not in seen:
+            seen.add(sid)
+            stations.append(station)
+    return stations[:MAX_STATIONS]
+
+
+def place_details(api, place_id):
+    """The Place PLACE_ID names."""
+    path = path_with(
+        "/locations/places/details/place/" + place_id,
+        filter=STATION_FILTER,
+        radius=STATION_RADIUS,
+        nearby_limit=MAX_STATIONS,
+    )
+    return Place(api.json(path))
+
+
+# ── Observations ────────────────────────────────────────────────────────
+
+# Older readings are a station that has stopped reporting.
+MAX_OBSERVATION_AGE = timedelta(minutes=90)
+
+
+def observations_for(api, place, now):
+    """The latest observations from the nearest of the place's stations
+    with a temperature at most MAX_OBSERVATION_AGE old; {} if none has.
+    A station BoM has no observations for (404) is passed over."""
+    for station in place.stations:
+        path = path_with(
+            f"/observations/latest/{station['id']}/atm/surf_air", include_qc_results="false"
+        )
+        try:
+            found = api.json(path)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            e.close()
+            continue
+        obs = dig(found, "obs")
+        observed = parse_time(obs.get("datetime_utc"))
+        if number(dig(obs, "temp").get("dry_bulb_1min_cel")) is None or observed is None:
+            continue
+        if now - observed > MAX_OBSERVATION_AGE:
+            continue
+        return observation_view(found, station)
+    return {}
+
+
+def observation_view(found, station):
+    """A station's latest observations, FOUND, as the widget shows them."""
+    obs = dig(found, "obs")
+    temp = dig(obs, "temp")
+    wind = dig(obs, "wind")
+    identity = dig(found, "stn", "identity")
     return {
-        "id": text_field(records, "id"),
-        "title": text_field(records, "title", "short_title"),
-        "phase": text_field(records, "phase"),
-        "issue_time": text_field(records, "issue_time"),
-        "expiry_time": text_field(records, "expiry_time"),
-        "html": body_html,
-        "images": [path for path in map(images.save, pngs) if path],
+        "temp": number(temp.get("dry_bulb_1min_cel")),
+        "temp_feels_like": number(temp.get("apparent_1min_cel")),
+        "humidity": number(temp.get("rel_hum_percent")),
+        "rain_since_9am": number(dig(obs, "precip").get("since_0900lct_total_mm")),
+        "wind": {
+            "speed_kilometre": kmh(wind.get("speed_10m_mps")),
+            "direction": text_field([wind], "dirn_10m_ord") or compass(wind.get("dirn_10m_deg_t")),
+        },
+        "gust": {"speed_kilometre": kmh(wind.get("gust_speed_10m_mps"))},
+        "station": {
+            "name": text_field([identity, station], "bom_stn_name", "name"),
+            "distance": number(station.get("distance")),
+        },
     }
 
 
-def warnings_for(get, geohash, now, images):
-    """The location's current warnings, each read from its detail and then
-    its summary."""
-    warnings = []
-    for warning in get("/locations/" + geohash + "/warnings").get("data", []):
-        if not isinstance(warning, dict) or not is_current(warning, now):
-            continue
-        if len(warnings) >= MAX_WARNINGS:
-            break
-        wid = text_field([warning], "id").strip()
-        detail = {}
-        if wid:
-            # Without its detail a warning still shows, by its summary's
-            # title, so a detail that fails to load or makes no sense is
-            # skipped rather than failing every warning.
-            try:
-                data = get("/warnings/" + urllib.parse.quote(wid, safe="")).get("data", {})
-                detail = data if isinstance(data, dict) else {}
-            except Exception as e:  # noqa: BLE001 (see above)
-                failure_from(e)  # closes an HTTP error's response
-        warnings.append(warning_view([detail, warning], images))
-    return warnings
+# ── Forecasts ───────────────────────────────────────────────────────────
 
 
-def hourly_for(get, geohash):
-    """The hourly forecast; empty where BoM offers none.
+def by_date(found, kind):
+    """FOUND's daily entries by their date_utc, each the dict at KIND
+    within it (or the whole entry for an empty KIND)."""
+    days = dig(found, "fcst").get("daily")
+    return {
+        day["date_utc"]: dig(day, *kind) if kind else day
+        for day in (days if isinstance(days, list) else [])
+        if isinstance(day, dict) and isinstance(day.get("date_utc"), str)
+    }
 
-    BoM answers 404 for the external territories (Lord Howe, Norfolk,
-    Christmas and Cocos Islands), which have daily forecasts only.
+
+def sun_times(api, place):
+    """Sunrise and sunset by date_utc, for the days around now."""
+    found = api.json(f"/forecasts/astro/{place.longitude}/{place.latitude}")
+    return by_date(found, ("astro",))
+
+
+def forecast_texts(api, place):
+    """The precis area's forecast words by date_utc; {} if the place has
+    no precis area."""
+    if not place.precis_area:
+        return {}
+    found = api.json(path_with("/forecasts/texts", aac=place.precis_area, timezone=place.timezone))
+    return by_date(found, ("atm", "surf_air", "weather"))
+
+
+def daily_for(api, place, sun):
+    """The daily forecast, from BoM's first day on, as the widget shows it;
+    empty off the grid."""
+    if place.grid is None:
+        return []
+    days = by_date(api.json(place.grid_path("daily")), ())
+    texts = forecast_texts(api, place)
+    return [day_view(day, texts.get(date, {}), sun.get(date, {})) for date, day in days.items()]
+
+
+def day_view(day, words, sun):
+    """One DAY of the daily forecast, with its WORDS and SUN times."""
+    air = dig(day, "atm", "surf_air")
+    uv = rounded(dig(air, "radiation").get("uv_clear_sky_max_code"))
+    return {
+        "date": day["date_utc"],
+        "short_text": text_field([words], "precis_text"),
+        "extended_text": text_field(
+            [words], "locality_text", "metropolitan_text", "public_district_text", "region_text"
+        ),
+        "icon_descriptor": icon_descriptor(dig(air, "weather").get("icon_code")),
+        "temp_max": number(air.get("temp_max_cel")),
+        "temp_min": number(air.get("temp_min_cel")),
+        "rain": {"chance": rounded(dig(air, "precip").get("any_probability_percent"))},
+        "uv": {"max_index": uv, "category": uv_category(uv)},
+        "astronomical": {
+            "sunrise_time": text_field([sun], "sunrise_utc") or None,
+            "sunset_time": text_field([sun], "sunset_utc") or None,
+        },
+    }
+
+
+def daylight(sun):
+    """The (sunrise, sunset) pairs in SUN, as datetimes."""
+    pairs = []
+    for times in sun.values():
+        rise, set_ = parse_time(times.get("sunrise_utc")), parse_time(times.get("sunset_utc"))
+        if rise and set_:
+            pairs.append((rise, set_))
+    return pairs
+
+
+def entries(found, kind):
+    """FOUND's entries of KIND (1hourly, 3hourly), from every day. Unlike
+    the daily forecast's, these responses list their days."""
+    days = found.get("fcst") if isinstance(found, dict) else None
+    out = []
+    for day in days if isinstance(days, list) else []:
+        items = day.get(kind) if isinstance(day, dict) else None
+        out += [i for i in (items if isinstance(items, list) else []) if isinstance(i, dict)]
+    return out
+
+
+def hourly_for(api, place, sun, now):
+    """The hourly forecast from the current hour on; empty off the grid,
+    or where BoM offers none (404).
+
+    The hourly forecast has no weather or chance of rain: those come from
+    the three-hourly period each hour falls in.
     """
+    if place.grid is None:
+        return []
     try:
-        return get("/locations/" + geohash + "/forecasts/hourly").get("data", [])
+        hours = entries(api.json(place.grid_path("1hourly")), "1hourly")
     except urllib.error.HTTPError as e:
         if e.code == 404:
             e.close()
             return []
         raise
+    periods = []
+    for period in entries(api.json(place.grid_path("3hourly")), "3hourly"):
+        start = parse_time(period.get("start_time_utc"))
+        end = parse_time(period.get("end_time_utc"))
+        if start and end:
+            periods.append((start, end, dig(period, "atm", "surf_air")))
+    this_hour = now.replace(minute=0, second=0, microsecond=0)
+    days = daylight(sun)
+    out = []
+    for hour in hours:
+        start = parse_time(hour.get("time_utc"))
+        if start is None or start < this_hour:
+            continue
+        period = next((air for first, end, air in periods if first <= start < end), {})
+        out.append(hour_view(hour, period, days))
+    return out
 
 
-def collect(get, geohash, query, now, cache):
+def hour_view(hour, period, days):
+    """One HOUR of the hourly forecast, with the weather of its three-hourly
+    PERIOD; night unless it starts between a sunrise and sunset in DAYS."""
+    air = dig(hour, "atm", "surf_air")
+    wind = dig(air, "wind")
+    start = parse_time(hour["time_utc"])
+    return {
+        "time": hour["time_utc"],
+        "temp": number(air.get("temp_cel")),
+        "temp_feels_like": number(air.get("temp_apparent_cel")),
+        "relative_humidity": number(air.get("hum_relative_percent")),
+        "dew_point": number(air.get("temp_dew_pt_cel")),
+        "wind": {
+            "speed_kilometre": kmh(wind.get("speed_10m_avg_mps")),
+            "direction": compass(wind.get("dirn_10m_deg_t")),
+            "gust_speed_kilometre": kmh(wind.get("gust_speed_10m_max_mps")),
+        },
+        "uv": rounded(dig(air, "radiation").get("uv_clear_sky_code")),
+        "rain": {"chance": rounded(dig(period, "precip").get("precip_any_probability_percent"))},
+        "icon_descriptor": icon_descriptor(dig(period, "weather").get("icon_code")),
+        "is_night": bool(days) and not any(rise <= start < set_ for rise, set_ in days),
+    }
+
+
+# ── Warnings ────────────────────────────────────────────────────────────
+
+# A warning's body, in order: the warning's own parts, each section's,
+# then its closing ones. Each may be HTML or plain text.
+WARNING_HEAD = ("sub_title", "issued_at")
+SECTION_PARTS = ("headline", "summary", "situation", "for_text", "prediction")
+WARNING_TAIL = ("advice", "instruction", "validity_text", "next_issue", "postamble1")
+# A section's map, "/products/IDN21041".
+PRODUCT_PATH = re.compile(r"/products/[A-Z0-9]{1,20}")
+
+
+class _PlainText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        self.parts.append(" ")
+
+
+def plain_text(markup):
+    """MARKUP's text, without tags, entities decoded and spaces collapsed:
+    BoM's warning titles can carry paragraph tags, and the widget shows a
+    title as plain text."""
+    parser = _PlainText()
+    parser.feed(markup)
+    parser.close()
+    return " ".join("".join(parser.parts).split())
+
+
+def as_markup(text):
+    """TEXT, HTML or plain, as HTML: plain text is escaped, its https URLs
+    made links."""
+    return text if LOOKS_LIKE_HTML.search(text) else "<p>" + linkify(text) + "</p>"
+
+
+def sections_of(detail):
+    """The sections of a warning's DETAIL."""
+    info = detail.get("info")
+    return [s for s in info if isinstance(s, dict)] if isinstance(info, list) else []
+
+
+def warning_body(detail):
+    """A warning's body as HTML, to be sanitised, from its DETAIL."""
+    parts = [text_field([detail], name) for name in WARNING_HEAD]
+    for section in sections_of(detail):
+        parts += [text_field([section], name) for name in SECTION_PARTS]
+    parts += [text_field([detail], name) for name in WARNING_TAIL]
+    return "".join(as_markup(part) for part in parts if part.strip())
+
+
+def warning_maps(api, detail):
+    """The PNG maps of a warning's DETAIL, each once, at most MAX_IMAGES.
+    A map that fails to load, or is not a PNG of sane dimensions, is left
+    out: the warning reads without it."""
+    links = []
+    for section in sections_of(detail):
+        link = text_field([section], "link_image")
+        if PRODUCT_PATH.fullmatch(link) and link not in links:
+            links.append(link)
+    maps = []
+    for link in links[:MAX_IMAGES]:
+        try:
+            data = checked_png(api.image(link))
+        except Exception as e:  # noqa: BLE001 (see above)
+            failure_from(e)  # closes an HTTP error's response
+            continue
+        if data:
+            maps.append(data)
+    return maps
+
+
+def warning_view(summary, detail, maps, images):
+    """The fields of a warning the widget shows, from its SUMMARY in the
+    list and its DETAIL: its body as safe RichText, and the paths of its
+    images (any in the body, then its MAPS), saved in the ImageStore
+    IMAGES."""
+    records = [detail, summary]
+    body_html, pngs = sanitise(warning_body(detail))
+    return {
+        "id": text_field(records, "id"),
+        "title": plain_text(text_field(records, "title", "short_title")),
+        "phase": text_field(records, "issue_type").lower(),
+        "issue_time": text_field(records, "issue_datetime_utc"),
+        "expiry_time": text_field(records, "expires_datetime_utc"),
+        "html": body_html,
+        "images": [path for path in map(images.save, [*pngs, *maps]) if path],
+    }
+
+
+def warnings_for(api, place, now, images):
+    """The place's current warnings, each read from its detail and then
+    its summary."""
+    listed = api.json(
+        path_with("/warnings/list", area_type="coordinate", area_code=place.warning_area())
+    )
+    warnings = []
+    for warning in listed.get("warnings") or []:
+        if not isinstance(warning, dict) or not is_current(warning, now):
+            continue
+        if len(warnings) >= MAX_WARNINGS:
+            break
+        wid = text_field([warning], "id").strip()
+        detail, maps = {}, []
+        if wid:
+            # Without its detail a warning still shows, by its summary's
+            # title, so a detail that fails to load or makes no sense is
+            # skipped rather than failing every warning.
+            try:
+                found = api.json("/warnings/warning/" + urllib.parse.quote(wid, safe=""))
+                detail = dig(found, "warning")
+                maps = warning_maps(api, detail)
+            except Exception as e:  # noqa: BLE001 (see above)
+                failure_from(e)  # closes an HTTP error's response
+        warnings.append(warning_view(warning, detail, maps, images))
+    return warnings
+
+
+# ── Answers kept between polls ──────────────────────────────────────────
+
+# A poll asks for nine things or more. A place's details and its sun times
+# change seldom, and BoM says when it will next issue each forecast, so
+# those answers are kept on disk between polls. Observations and warnings
+# are always asked for: they are what a poll is for.
+DETAILS_KEEP = timedelta(hours=24)
+SUN_KEEP = timedelta(hours=24)
+# A forecast is kept until BoM's next issue of it, but no longer than this.
+FORECAST_KEEP = timedelta(hours=6)
+# A kept answer not used for this long is pruned; none is kept longer.
+RESPONSE_PRUNE_AFTER = 2 * DETAILS_KEEP
+RESPONSE_NAME = re.compile(r"[0-9a-f]{64}\.json")
+
+
+def kept_until(path, body, now):
+    """Until when the answer BODY to PATH may be used instead of asking
+    again, from NOW; None if it is not kept."""
+    if path.startswith("/locations/places/"):
+        return now + DETAILS_KEEP
+    if path.startswith("/forecasts/astro/"):
+        return now + SUN_KEEP
+    if path.startswith("/forecasts/"):
+        next_issue = parse_time(dig(body, "meta").get("issue_time_next_utc"))
+        if next_issue is None or next_issue <= now:
+            return None  # due, or BoM is late: ask each poll until it is out
+        return min(next_issue, now + FORECAST_KEEP)
+    return None
+
+
+class ResponseCache:
+    """API answers kept on disk, each until its expiry, in a private
+    directory of the widget's (see ImageStore). A kept answer that is
+    missing, unreadable, not the user's or expired is asked for again.
+    Failing to keep one is not an error: keeping only saves requests."""
+
+    def __init__(self, cache):
+        self.cache = cache
+        self._own = [cache / CACHE_NAME, cache / CACHE_NAME / "responses"]
+        self.directory = self._own[-1]
+
+    def _private(self, create):
+        return private_cache(self.cache, create) and all(
+            private_directory(path, create) for path in self._own
+        )
+
+    def _file(self, path):
+        return self.directory / (hashlib.sha256(path.encode()).hexdigest() + ".json")
+
+    def get(self, path, now):
+        """The kept answer to PATH, if it is still good at NOW; else None."""
+        try:
+            if not self._private(create=False):
+                return None
+            file = self._file(path)
+            info = file.lstat()
+            # Its type is checked before it is read: reading a FIFO would
+            # block.
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                return None
+            if info.st_size > 2 * MAX_RESPONSE:
+                return None
+            entry = json.loads(file.read_bytes())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(entry, dict) or entry.get("path") != path:
+            return None
+        expires = parse_time(entry.get("expires"))
+        if expires is None or expires <= now:
+            return None
+        return entry.get("body")
+
+    def put(self, path, body, expires):
+        """Keep BODY as the answer to PATH until EXPIRES."""
+        entry = {"path": path, "expires": expires.isoformat(), "body": body}
+        try:
+            self._private(create=True)
+            with tempfile.NamedTemporaryFile(
+                "w", dir=self.directory, suffix=".tmp", delete=False
+            ) as f:
+                json.dump(entry, f)
+            os.replace(f.name, self._file(path))
+        except OSError:
+            pass
+
+    def prune(self, older_than=RESPONSE_PRUNE_AFTER):
+        """Delete kept answers, and leftover temporary files, not written
+        for OLDER_THAN. Anything else in the directory is not ours."""
+        try:
+            if not self._private(create=False):
+                return
+            cutoff = time.time() - older_than.total_seconds()
+            for file in self.directory.iterdir():
+                if not (RESPONSE_NAME.fullmatch(file.name) or TEMP_NAME.fullmatch(file.name)):
+                    continue
+                try:
+                    info = file.lstat()
+                    if not stat.S_ISDIR(info.st_mode) and info.st_mtime < cutoff:
+                        file.unlink()
+                except FileNotFoundError:
+                    pass
+        except OSError:
+            pass
+
+
+class CachedApi:
+    """The API, answering from a ResponseCache what it can at NOW."""
+
+    def __init__(self, api, responses, now):
+        self.api = api
+        self.responses = responses
+        self.now = now
+
+    def json(self, path):
+        body = self.responses.get(path, self.now)
+        if body is not None:
+            return body
+        body = self.api.json(path)
+        expires = kept_until(path, body, self.now)
+        if expires is not None:
+            self.responses.put(path, body, expires)
+        return body
+
+    def image(self, path):
+        return self.api.image(path)
+
+
+def collect(api, place_id, query, now, cache):
     """Everything the widget shows, as one JSON-ready dict."""
     if not query.strip():
         raise Failure("no_location", permanent=True)
     out = {"ok": True}
-    if not GEOHASH.fullmatch(geohash):
-        geohash = ""
-    if not geohash:
-        geohash, out["locationName"] = resolve(get, query)
-    out["geohash"] = geohash
-    base = "/locations/" + geohash
-    out["observations"] = get(base + "/observations").get("data", {})
+    if not PLACE_ID.fullmatch(place_id):
+        place_id = ""
+    if not place_id:
+        place_id, out["locationName"] = resolve(api, query)
+    out["placeId"] = place_id
+    place = place_details(api, place_id)
+    sun = sun_times(api, place)
+    out["observations"] = observations_for(api, place, now)
     # One more day than the widget shows: just after local midnight BoM
     # can still list the day that ended, which the widget skips.
-    out["forecast"] = get(base + "/forecasts/daily").get("data", [])[:8]
+    out["forecast"] = daily_for(api, place, sun)[:8]
     # The hourly forecast and warnings are extras: if one fails, the rest is
     # still worth showing. None means unknown, so the widget keeps what it
     # had; an empty list would mean there are none.
     try:
         # More than the widget shows: it drops slots that have passed
         # before the next poll.
-        out["hourly"] = hourly_for(get, geohash)[:12]
+        out["hourly"] = hourly_for(api, place, sun, now)[:12]
     except Exception as e:  # noqa: BLE001 (see above)
         out["hourly"] = None
         out["hourlyError"] = failure_from(e).detail
     # Each place's images apart, so two widgets for two places do not prune
     # each other's.
-    images = ImageStore(cache, CACHE_NAME, "warnings", geohash)
+    images = ImageStore(cache, CACHE_NAME, "warnings", place_id)
     try:
-        out["warnings"] = warnings_for(get, geohash, now, images)
+        out["warnings"] = warnings_for(api, place, now, images)
     except Exception as e:  # noqa: BLE001 (see above)
         out["warnings"] = None
         out["warningsError"] = failure_from(e).detail
@@ -812,7 +1401,7 @@ def collect(get, geohash, query, now, cache):
         # the poll.
         try:
             images.prune()
-            prune_former_places(cache, geohash)
+            prune_former_places(cache, place_id)
         except OSError:
             pass
     if images.problem:
@@ -821,11 +1410,14 @@ def collect(get, geohash, query, now, cache):
 
 
 def main(argv):
-    version, geohash, query = argv[1:4]
+    version, place_id, query = argv[1:4]
     previous = signal.signal(signal.SIGALRM, _deadline_passed)
     signal.alarm(POLL_DEADLINE)
+    now = datetime.now(UTC)
+    responses = ResponseCache(user_cache())
     try:
-        result = collect(make_get(version), geohash, query, datetime.now(UTC), user_cache())
+        api = CachedApi(make_api(version), responses, now)
+        result = collect(api, place_id, query, now, user_cache())
     except (Exception, PollTimedOut) as e:  # noqa: BLE001 (every outcome is one JSON object)
         failure = failure_from(e)
         result = {
@@ -837,9 +1429,10 @@ def main(argv):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+    responses.prune()
     # Every result names the request it answers: polls can overlap, and
     # the widget drops answers to a request it would no longer make.
-    result["request"] = {"query": query, "geohash": geohash}
+    result["request"] = {"query": query, "placeId": place_id}
     print(json.dumps(result))
 
 
