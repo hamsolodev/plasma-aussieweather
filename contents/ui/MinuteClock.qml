@@ -34,6 +34,17 @@ QtObject {
         return Helpers.isSameDay(ms, now.getTime()) ? timeText(at) : dateTimeText(at)
     }
 
+    // Set now to the current time and tick again just past the next minute.
+    // For when now must not trail the real time: a fetch is stamped with
+    // the real time, and now, a minute behind at most while awake, is still
+    // the time of a sleep after a wake (Qt timers do not count it) until
+    // the next tick.
+    function sync() {
+        now = new Date()
+        _tick.interval = Helpers.msToNextMinute(Date.now())
+        _tick.restart()
+    }
+
     property Timer _tick: Timer {
         interval: Helpers.msToNextMinute(Date.now())
         running: true
