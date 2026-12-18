@@ -117,13 +117,6 @@ TestCase {
         verify(model({ interval: tenMinutes, lastSuccessMs: now - 25 * 60000 }).isStale)
     }
 
-    // At startup, and after each poll, the fetch lands after the minute
-    // clock's last tick: the panel must not dim the temperature it just got.
-    function test_not_stale_just_after_a_poll() {
-        var now = Date.parse("2026-10-24T00:30:00Z")
-        verify(!model({ lastSuccessMs: now + 20000 }).isStale)
-    }
-
     // Warnings kept through a failed fetch must still expire.
     function test_expired_warnings_are_dropped() {
         var m = model({ warnings: [

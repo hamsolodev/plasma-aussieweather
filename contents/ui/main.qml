@@ -43,6 +43,9 @@ PlasmoidItem {
         id: weatherModel
         now: minuteClock.now
         interval: root.pollInterval
+        // A fetch is stamped with the real time; a clock behind it would
+        // make the data just fetched look stale (a clock stepped back).
+        onLastSuccessMsChanged: minuteClock.sync()
     }
 
     WeatherSource {

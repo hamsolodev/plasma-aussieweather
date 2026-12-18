@@ -321,19 +321,11 @@ function msToNextMinute(nowMs) {
     return 60000 - nowMs % 60000 + 50
 }
 
-// How far a fetch may seem to lie ahead of nowMs before isStale takes it
-// for a clock stepped back. nowMs is MinuteClock.now, which trails the real
-// time by up to a minute (it ticks just past each minute, later when the
-// system is busy), while a fetch is stamped with the real time: a fetch is
-// "ahead" of now until the next tick.
-var STALE_CLOCK_SLACK_MS = 2 * 60000
-
 // Whether data last fetched at lastMs is out of date at nowMs: two polls in
 // a row have been missed, or the clock has stepped back past the fetch, so
 // its age is unknown. False before the first fetch (lastMs 0).
 function isStale(lastMs, nowMs, intervalMs) {
-    return lastMs > 0 && (lastMs - nowMs > STALE_CLOCK_SLACK_MS
-                          || nowMs - lastMs > 2 * intervalMs)
+    return lastMs > 0 && (nowMs < lastMs || nowMs - lastMs > 2 * intervalMs)
 }
 
 // Whether two times fall on the same local calendar day.
