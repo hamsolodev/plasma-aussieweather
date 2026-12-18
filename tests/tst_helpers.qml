@@ -409,6 +409,17 @@ TestCase {
         verify(Helpers.isStale(last, last - 10 * 3600000, 600000))
     }
 
+    // The minute clock trails the real time that stamps a fetch, so a fetch
+    // just made is ahead of "now" until the next tick: fresh data, not a
+    // clock stepped back.
+    function test_isStale_not_for_a_fetch_since_the_last_minute_tick() {
+        var tick = Date.UTC(2026, 9, 24, 10, 0, 0, 50)
+        verify(!Helpers.isStale(tick + 5000, tick, 600000))
+        verify(!Helpers.isStale(tick + 59950, tick, 600000))
+        // A late tick.
+        verify(!Helpers.isStale(tick + 90000, tick, 600000))
+    }
+
     function test_isStale_not_before_the_first_poll() {
         verify(!Helpers.isStale(0, Date.UTC(2026, 9, 24), 600000))
     }
