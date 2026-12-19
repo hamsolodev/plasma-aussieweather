@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.2 — 2026-12-19
+
+Fixes
+- The panel no longer dims the temperature it has just fetched, or says
+  "Last updated …" when hovered: this happened after starting up, after
+  updates, and after waking from sleep
+
 ## 1.9.1 — 2026-12-14
 
 Fixes
